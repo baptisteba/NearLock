@@ -45,6 +45,23 @@ function Resolve-NearLockLaunch {
     }
 }
 
+# Writes a tiny .vbs wrapper that invokes powershell.exe via WshShell.Run (show=0),
+# eliminating the conhost flash that Task Scheduler produces when launching powershell.exe directly.
+function Ensure-WatchdogVbs {
+    $scriptPath = if ($PSCommandPath) { $PSCommandPath }
+                  elseif ($PSScriptRoot) { Join-Path $PSScriptRoot 'NearLock-Single.ps1' }
+                  else { 'C:\Users\bd200\Scripts\NearLock-GitHub\NearLock-Single.ps1' }
+    $vbsPath = Join-Path $script:dataDir 'NearLock-Watchdog.vbs'
+    $cmd = 'powershell.exe -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ""' + $scriptPath + '"" --watchdog'
+    $vbsContent = "Set WshShell = CreateObject(""WScript.Shell"")`r`nWshShell.Run ""$cmd"", 0, False`r`n"
+    $needsWrite = $true
+    if (Test-Path $vbsPath) {
+        try { if ((Get-Content -Path $vbsPath -Raw -ErrorAction Stop) -eq $vbsContent) { $needsWrite = $false } } catch {}
+    }
+    if ($needsWrite) { Set-Content -Path $vbsPath -Value $vbsContent -Encoding ASCII -NoNewline }
+    return $vbsPath
+}
+
 # --- Watchdog mode (--watchdog) ---
 # When launched with --watchdog, just check if NearLock needs restarting and exit.
 if ($args -contains "--watchdog") {
@@ -254,8 +271,12 @@ function Set-StartOnBoot($enabled) {
             # Construire la commande de lancement sans passer par NearLock.exe non signé
             $launch = Resolve-NearLockLaunch
             if ($launch.ArgumentList) {
-                $action = New-ScheduledTaskAction -Execute "`"$($launch.FilePath)`"" -Argument "$($launch.ArgumentList) --watchdog"
+                # .ps1 mode: launch via wscript.exe + .vbs wrapper (no console flash on Win11)
+                $vbs = Ensure-WatchdogVbs
+                $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$vbs`""
             } else {
+                # .exe mode: WinExe subsystem, no flash — stale .vbs no longer needed
+                Remove-Item -Path (Join-Path $script:dataDir 'NearLock-Watchdog.vbs') -Force -ErrorAction SilentlyContinue
                 $action = New-ScheduledTaskAction -Execute "`"$($launch.FilePath)`"" -Argument "--watchdog"
             }
 
@@ -272,6 +293,7 @@ function Set-StartOnBoot($enabled) {
                 -ErrorAction Stop | Out-Null
         } else {
             Unregister-ScheduledTask -TaskName $script:taskName -Confirm:$false -ErrorAction SilentlyContinue
+            Remove-Item -Path (Join-Path $script:dataDir 'NearLock-Watchdog.vbs') -Force -ErrorAction SilentlyContinue
         }
         Save-Config -startOnBoot $enabled
         return $true
@@ -287,7 +309,8 @@ try {
         $taskExe = $task.Actions[0].Execute -replace '"', ''
         $taskArgs = $task.Actions[0].Arguments
         $valid = if ($launch.ArgumentList) {
-            ($taskExe -match 'powershell(\.exe)?$') -and ($taskArgs -like '*NearLock-Single.ps1*')
+            $vbsPath = Ensure-WatchdogVbs
+            ($taskExe -match 'wscript(\.exe)?$') -and ($taskArgs -like "*NearLock-Watchdog.vbs*") -and (Test-Path $vbsPath)
         } else {
             $taskExe -eq $launch.FilePath
         }
