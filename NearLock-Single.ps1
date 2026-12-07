@@ -1119,6 +1119,9 @@ $script:monitorScript = {
     $graceAfterLock   = 30     # Grace period after auto-lock (seconds)
     $btErrorMax       = 5      # Consecutive BT errors before grace (stack failure)
     $deepScanEvery    = 5      # Deep scan every N polls during SEARCHING
+    $bleSearchInterval     = 60    # SEARCHING: at most one BLE GATT probe per N seconds...
+    $bleSearchBackoffAfter = 900   # ...for the first N seconds of a search,
+    $bleSearchIntervalLong = 300   # then one per N seconds (bthserv handle leak mitigation)
 
     # ================================================================
     # STATE MACHINE
@@ -1133,6 +1136,8 @@ $script:monitorScript = {
     $btErrors          = 0
     $searchLogged      = $false
     $searchPolls       = 0
+    $searchSince       = Get-Date
+    $lastBLEAttempt    = $null
 
     # ================================================================
     # DETECTION FUNCTIONS (structured results with Ok/Present)
@@ -1148,7 +1153,12 @@ $script:monitorScript = {
     }
 
     # Medium: BLE GATT proximity (~1-8s) - detects nearby even without active connection
+    # Each uncached GATT discovery leaves ~1-2 handles in the bthserv service that are never
+    # released (measured: 19 days of 4 s polling while searching = ~92k handles, ~1 GB).
+    # So: dispose everything deterministically, and callers must throttle this (see $bleSearch*).
+    # NB: WinRT IClosable is projected as IDisposable in PS 5.1 — .Close() does not exist.
     function Test-BLEGatt {
+        $dev = $null; $svc = $null
         try {
             $dev = Await-WinRT ([Windows.Devices.Bluetooth.BluetoothLEDevice]::FromBluetoothAddressAsync($targetBLEAddr)) ([Windows.Devices.Bluetooth.BluetoothLEDevice])
             if ($null -eq $dev) { return @{ Ok = $true; Present = $false } }
@@ -1157,10 +1167,14 @@ $script:monitorScript = {
             $near = ($null -ne $svc -and
                      $svc.Status -eq [Windows.Devices.Bluetooth.GenericAttributeProfile.GattCommunicationStatus]::Success -and
                      $dev.ConnectionStatus -eq [Windows.Devices.Bluetooth.BluetoothConnectionStatus]::Connected)
-            try { $dev.Close() } catch {}
             return @{ Ok = $true; Present = $near }
         } catch {
             return @{ Ok = $false; Present = $false }
+        } finally {
+            if ($null -ne $svc -and $null -ne $svc.Services) {
+                foreach ($s in $svc.Services) { try { $s.Dispose() } catch {} }
+            }
+            if ($null -ne $dev) { try { $dev.Dispose() } catch {} }
         }
     }
 
@@ -1174,13 +1188,13 @@ $script:monitorScript = {
     }
 
     # Combined fast check: Classic BT + BLE GATT (short-circuits if Classic finds device)
-    function Test-Fast {
+    function Test-Fast([switch]$SkipBLE) {
         $c = Test-ClassicBT
         if ($c.Ok -and $c.Present) {
             return @{ Present = $true; AllError = $false; Methods = @("classic") }
         }
-        # Classic didn't find it - try BLE GATT
-        $b = Test-BLEGatt
+        # Classic didn't find it - try BLE GATT (unless throttled by caller)
+        $b = if ($SkipBLE) { @{ Ok = $false; Present = $false } } else { Test-BLEGatt }
         $methods = @(); $anyOk = $false
         if ($c.Ok) { $anyOk = $true; if ($c.Present) { $methods += "classic" } }
         if ($b.Ok) { $anyOk = $true; if ($b.Present) { $methods += "BLE" } }
@@ -1188,8 +1202,8 @@ $script:monitorScript = {
     }
 
     # Deep check: all methods including slow inquiry scan
-    function Test-Deep {
-        $r = Test-Fast
+    function Test-Deep([switch]$SkipBLE) {
+        $r = Test-Fast -SkipBLE:$SkipBLE
         if ($r.Present) { return $r }
         $s = Test-ClassicScan
         if ($s.Ok -and $s.Present) { $r.Present = $true; $r.Methods += "scan" }
@@ -1225,14 +1239,21 @@ $script:monitorScript = {
                     if (-not $searchLogged) {
                         Write-Log "$deviceName - searching..."
                         $searchLogged = $true
+                        $searchSince = $now
+                        $lastBLEAttempt = $null
                     }
                     $searchPolls++
 
+                    # Throttle BLE GATT while searching (it leaks handles in bthserv, see Test-BLEGatt)
+                    $bleEvery = if (($now - $searchSince).TotalSeconds -lt $bleSearchBackoffAfter) { $bleSearchInterval } else { $bleSearchIntervalLong }
+                    $skipBLE = ($null -ne $lastBLEAttempt) -and (($now - $lastBLEAttempt).TotalSeconds -lt $bleEvery)
+                    if (-not $skipBLE) { $lastBLEAttempt = $now }
+
                     # Alternate fast checks with periodic deep scans (inquiry)
                     if ($searchPolls % $deepScanEvery -eq 0) {
-                        $r = Test-Deep
+                        $r = Test-Deep -SkipBLE:$skipBLE
                     } else {
-                        $r = Test-Fast
+                        $r = Test-Fast -SkipBLE:$skipBLE
                     }
 
                     if ($r.Present) {
